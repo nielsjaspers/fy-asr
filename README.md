@@ -93,25 +93,28 @@ uv run fy-asr codeswitch check --manifest data/prepared/test.jsonl --source fris
 
 ## Results
 
-Word error rate on held-out test sets with unseen speakers, after lowercasing and removing punctuation. Greedy decoding unless stated. Bold marks the lowest WER on each test set. All choices for the open models were made on the dev sets.
+Word error rate / character error rate in percent, on held-out test sets with unseen speakers, after lowercasing and removing punctuation. Greedy decoding. All choices for the open models were made on the dev sets. Retraining `open-lora` and `private-lora` with the same recipe changed their WER by up to 0.7 and 1.1 points, so bold marks the lowest WER on each test set and every model within 1.1 points of it.
 
-| Test set | wav2vec2 baseline | Amooie et al. | Bartelds | Meta Omnilingual | `open-lora` | [`whisper-large-v3-turbo-fy`](https://huggingface.co/nielsjaspers/whisper-large-v3-turbo-fy) (`open-full`) | `private-lora` |
-|---|---|---|---|---|---|---|---|
-| Common Voice 17, 3,171 clips (read) | 14.8% | 13.4% | n/a | 14.2% | 10.3% | 10.0% | **9.4%** |
-| Common Voice 22, 3,173 clips (read) | 14.7% | 13.3% | n/a | 14.1% | 10.2% | 9.9% | **9.3%** |
-| FRIS, 1,770 clips (conversation) | 59.8% | 57.8% | 66.1% | 54.1% | 20.8% | **20.5%** | 20.6% |
-| FRIS long-form, 24 recordings, 4.6 h | 59.3% | 62.4% | 58.2% | 57.8% | 20.2% | **19.3%** | 19.7% |
-| FRIS long-form, beam 5 |  |  |  |  | 19.7% | 18.9% | **18.8%** |
-| Boarnsterhim, 9 speakers, 3.1 h (home interviews) | 58.7% | 64.9% | 74.2% | 55.3% | 34.6% | 34.5% | **23.1%** |
+| Test set | Whisper large-v3-turbo | wav2vec2 baseline | Amooie et al. | Bartelds | Meta Omnilingual | `open-lora` | [`whisper-large-v3-turbo-fy`](https://huggingface.co/nielsjaspers/whisper-large-v3-turbo-fy) (`open-full`) | `private-lora` |
+|---|---|---|---|---|---|---|---|---|
+| Common Voice 17, 3,171 clips (read) | 82.0 / 35.1 | 14.8 / 4.0 | 13.4 / 3.6 | n/a | 14.2 / 4.0 | **10.3** / 3.1 | **10.0** / 3.0 | **9.4** / 2.7 |
+| Common Voice 22, 3,173 clips (read) | 81.6 / 34.8 | 14.7 / 4.0 | 13.3 / 3.6 | n/a | 14.1 / 4.0 | **10.3** / 3.1 | **9.9** / 2.9 | **9.4** / 2.8 |
+| FRIS, 1,770 clips (conversation) | 77.0 / 42.6 | 59.8 / 31.0 | 57.8 / 29.9 | 66.1 / 43.9 | 54.1 / 28.7 | **20.5** / 12.3 | **20.5** / 12.6 | **19.5** / 11.7 |
+| FRIS long-form, 24 recordings, 4.6 h | 74.2 / 40.4 | 59.3 / 30.1 | 62.4 / 31.8 | 58.2 / 37.4 | 57.8 / 35.9 | **20.0** / 11.6 | **19.3** / 11.2 | **19.1** / 11.2 |
+| Boarnsterhim, 9 speakers, 3.1 h (home interviews) | 83.0 / 48.2 | 58.7 / 29.0 | 64.9 / 33.4 | 74.2 / 50.4 | 55.3 / 28.5 | 33.9 / 18.6 | 34.5 / 19.6 | **22.7** / 12.5 |
 
-The best publishable model is `whisper-large-v3-turbo-fy` (`open-full`). `private-lora` scores best on Common Voice and Boarnsterhim, but it is trained on Boarnsterhim and cannot be published (see [Boarnsterhim](#boarnsterhim-optional-restricted)).
+With beam search (`--beams 5`), `open-full` reaches 18.9% WER on FRIS long-form.
+
+The best publishable model is `whisper-large-v3-turbo-fy` (`open-full`). The three models in this repo are about level on Common Voice and FRIS. `private-lora` is clearly better only on Boarnsterhim, the corpus it is trained on, and it cannot be published (see [Boarnsterhim](#boarnsterhim-optional-restricted)).
+
+- **Whisper large-v3-turbo:** [`openai/whisper-large-v3-turbo`](https://huggingface.co/openai/whisper-large-v3-turbo) without fine-tuning, the base model of the Whisper models here. Whisper has no Frisian token, so it is decoded with the Dutch token (`nl`) that the fine-tuned models also use; with `--language auto` it scores the same or worse on every test set (on long-form it detects Dutch in every window).
 
 - **wav2vec2 baseline:** [`greenw0lf/wav2vec2-large-xls-r-1b-frisian`](https://huggingface.co/greenw0lf/wav2vec2-large-xls-r-1b-frisian), XLS-R 1B fine-tuned on Common Voice Frisian.
 - **Amooie et al.:** [`Reihaneh/wav2vec2_fy_nl_best_frisian_1`](https://huggingface.co/Reihaneh/wav2vec2_fy_nl_best_frisian_1), XLS-R 1B fine-tuned on Frisian and Dutch ([Amooie et al., 2025](https://arxiv.org/abs/2502.04883), which reports 13.1% on Common Voice 17). The model starts every transcript with a `[FY-NL]` language-ID tag, a label from its training setup rather than spoken words; the transcriber removes it. With the tag removed, its Common Voice 17 result matches the 13.1% the paper reports.
 - **Bartelds:** [`bartelds/whisper-large-v3-turbo-fy-cv22`](https://huggingface.co/bartelds/whisper-large-v3-turbo-fy-cv22), the same Whisper base fine-tuned on Common Voice 22, decoded with its own language detection (`--language auto`). Its training data includes every sentence of the Common Voice test sets, so it is not scored there.
 - **Meta Omnilingual:** [`omniASR_LLM_7B_v2`](https://github.com/facebookresearch/omnilingual-asr), the largest supervised model of Meta's Omnilingual ASR (7.8B parameters), decoded in BF16 with the West Frisian language code (`fry_Latn`). Its dependencies conflict with this repo's, so it was run with Meta's own inference pipeline and scored with the same test sets and normalization. Long-form recordings were cut into the same 30 s VAD windows as the Whisper models. Its Common Voice CER (4.0%) matches the Frisian CER that Meta reports. On conversation it often writes Dutch forms, such as "heel" for "hiel", and "het" and "wel", which do not occur in the FRIS references.
 - The Common Voice 17 test set comes from the [`fsicoli/common_voice_17_0`](https://huggingface.co/datasets/fsicoli/common_voice_17_0) mirror and is not part of `prepare`. It shares 98% of its clips with the Common Voice 22 test set. None of its clips or speakers are in the training data of the models in this repo or of Amooie et al.; apart from 8 everyday phrases such as "dat wit ik net", neither are its sentences.
-- Models trained without Frisian conversation stay between 54 and 66% on conversation. The models in this repo, trained with FRIS conversations, reach about 20%. They also do better on Boarnsterhim, a corpus of spontaneous speech they never saw (34.5% against 55.3 to 74.2%). Training all weights instead of LoRA adapters helps most on long-form conversation (0.9 points); Boarnsterhim data helps most on speech like its own.
+- Public models with Frisian support but without Frisian conversation in their training data stay between 54 and 66% on conversation. The models in this repo, trained with FRIS conversations, reach about 20%. `open-lora` and `open-full` also do better on Boarnsterhim, a corpus of spontaneous speech they never saw (33.9 and 34.5% against 55.3 to 74.2%). Training all weights instead of LoRA adapters makes no difference beyond run-to-run variance; Boarnsterhim data helps most on speech like its own.
 
 ## Development
 
