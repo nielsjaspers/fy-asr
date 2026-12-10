@@ -79,7 +79,17 @@ uv run fy-asr eval data/prepared/longform_test.jsonl --long-form --beams 5
 uv run fy-asr eval data/prepared/test.jsonl --model bartelds/whisper-large-v3-turbo-fy-cv22 --language auto
 ```
 
-`--long-form` runs the full transcription pipeline on each recording. `-n` limits the number of items per source. `--language auto` lets Whisper detect the language instead of forcing `nl`.
+`--long-form` runs the full transcription pipeline on each recording. `-n` limits the number of items per source. `--language auto` lets Whisper detect the language instead of forcing `nl`. `--save` writes each transcript to a JSONL file.
+
+### Dutch words in Frisian speech
+
+```sh
+uv run fy-asr eval data/prepared/test.jsonl --save fris.jsonl
+uv run fy-asr codeswitch report data/prepared/test.jsonl fris.jsonl --source fris
+uv run fy-asr codeswitch check --manifest data/prepared/test.jsonl --source fris
+```
+
+`codeswitch report` splits the errors in a saved file by language. A word counts as Dutch-origin when it is in the OpenTaal Dutch word list and not in the Frisian word list of the Fryske Akademy, apart from a short hand-checked list of exceptions. For each group it gives the share of reference words that are substituted or deleted, with a 95% interval from resampling whole recordings. It compares Dutch and Frisian words before and after matching them on length and frequency in the training data, and sorts the errors by what the model wrote instead: nothing, a word from the Frisian list, the Dutch list, both or neither. For Dutch-list and code-switch words it also counts likely Frisian equivalents (such as `toen` > `doe`): substitutions where the English glosses of the two words in Wiktionary overlap. This check is approximate, and it covers only words that Wiktionary has. It does this for all utterances and again for only the utterances that contain both groups; `--sentences` treats each reference sentence of a long-form item as an utterance. On Boarnsterhim it also scores the Dutch forms (Dutchisms) that the transcribers marked with square brackets, per speaker as well; `prepare` keeps these as word indices in the `bracketed` field of the manifest, and `--drop-speaker` leaves a speaker out. `codeswitch sample` writes a random sample of code-switch errors with these labels to a CSV file, for checking by hand. `codeswitch check` tests the tagger on the gold language labels of the UD Frisian-Dutch FAME treebank, and `--exceptions-csv` writes the hand-made word decisions and the most frequent Dutch-tagged words for review. The word lists, the treebank and the Wiktionary extracts (about 260 MB) are downloaded to `data/raw/wordlists/` on first use.
 
 ## Results
 
@@ -120,6 +130,9 @@ The code is released under the [MIT license](LICENSE).
 - [Project FRIS Frisian dialogue corpus](https://huggingface.co/datasets/Juvoly/Frisian-dialogue), Juvoly, CC BY-SA 4.0. Because of this license, the published models (`open-full`, `open-lora`) are released under CC BY-SA 4.0.
 - Boarnsterhim Corpus (Version 2.0) (2025) [Data set]. Available at the Dutch Language Institute: http://hdl.handle.net/10032/tm-a3-c6. Fryske Akademy. Used only for `private-lora` and the Boarnsterhim test set, under its non-commercial license.
 - [Silero VAD](https://github.com/snakers4/silero-vad), MIT license.
+- Word lists for `codeswitch`, downloaded on first use: the [OpenTaal Dutch word list](https://github.com/OpenTaal/opentaal-wordlist) (BSD-3-Clause or CC BY 3.0) and the Frisian word list of the [Fryske Akademy](https://fryske-akademy.nl), via [`PanderMusubi/frisian`](https://github.com/PanderMusubi/frisian) (GPL-3.0).
+- Wiktionary (CC BY-SA 4.0), via the West Frisian and Dutch extracts of [kaikki.org](https://kaikki.org) (Ylonen, 2022), used for the approximate translation check in `codeswitch`. These extracts are updated weekly and are not pinned.
+- [UD Frisian-Dutch FAME treebank](https://github.com/UniversalDependencies/UD_Frisian_Dutch-Fame), Braggaar and van der Goot (2021), with language labels from the FAME! corpus (Yilmaz et al., 2016), CC BY-SA 4.0. Used only to test the `codeswitch` tagger.
 - Comparison models: [`greenw0lf/wav2vec2-large-xls-r-1b-frisian`](https://huggingface.co/greenw0lf/wav2vec2-large-xls-r-1b-frisian), [`Reihaneh/wav2vec2_fy_nl_best_frisian_1`](https://huggingface.co/Reihaneh/wav2vec2_fy_nl_best_frisian_1), [`bartelds/whisper-large-v3-turbo-fy-cv22`](https://huggingface.co/bartelds/whisper-large-v3-turbo-fy-cv22), [Omnilingual ASR](https://github.com/facebookresearch/omnilingual-asr) (`omniASR_LLM_7B_v2`).
 
 **AI assistance:** this project was developed with support from AI coding assistants: Claude Code (Anthropic) and Codex (OpenAI). They were used for writing code and documentation, literature and data research, and code review. All experiments were run, and all results measured, locally on the hardware described above. All code, documentation and results went through human review before publication.

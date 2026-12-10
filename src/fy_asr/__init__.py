@@ -1,10 +1,12 @@
 import argparse
+import json
 from itertools import islice
 from pathlib import Path
 
 import torch
 from transformers import AutoConfig
 
+from fy_asr import codeswitch
 from fy_asr.asr import Transcriber
 from fy_asr.audio import load_audio
 from fy_asr.corpora import Utterance, prepare, read_manifest
@@ -62,6 +64,62 @@ def main() -> None:
     eval_cmd.add_argument(
         "--long-form", action="store_true", help="items are full recordings"
     )
+    eval_cmd.add_argument(
+        "--save", type=Path, help="write each transcript to this JSONL file"
+    )
+
+    switch_cmd = commands.add_parser(
+        "codeswitch", help="error rates on Dutch and Frisian words"
+    )
+    switch_cmd.add_argument("--data-dir", type=Path, default=Path("data"))
+    switch_actions = switch_cmd.add_subparsers(dest="action", required=True)
+    check_cmd = switch_actions.add_parser(
+        "check", help="test the word-list tagger on the UD Frisian-Dutch FAME treebank"
+    )
+    check_cmd.add_argument(
+        "--manifest",
+        type=Path,
+        action="append",
+        default=[],
+        help="also list the words it tags Dutch here (repeatable)",
+    )
+    check_cmd.add_argument(
+        "--exceptions-csv",
+        type=Path,
+        help="write the hand-made word decisions and top Dutch-tagged words here",
+    )
+    check_cmd.add_argument("--top", type=int, default=50)
+    report_cmd = switch_actions.add_parser(
+        "report", help="score transcripts written by eval --save"
+    )
+    report_cmd.add_argument("manifest", type=Path)
+    report_cmd.add_argument("predictions", type=Path, nargs="+")
+    report_cmd.add_argument(
+        "--sentences",
+        action="store_true",
+        help="treat each reference sentence as an utterance (for long-form items)",
+    )
+    sample_cmd = switch_actions.add_parser(
+        "sample", help="write a random sample of code-switch errors to label by hand"
+    )
+    sample_cmd.add_argument("manifest", type=Path)
+    sample_cmd.add_argument("predictions", type=Path)
+    sample_cmd.add_argument("--out", type=Path, required=True)
+    sample_cmd.add_argument("-n", type=int, default=100)
+    sample_cmd.add_argument("--seed", type=int, default=0)
+    for command in (check_cmd, report_cmd, sample_cmd):
+        command.add_argument("--source", action="append", help="keep only this source")
+    for command in (report_cmd, sample_cmd):
+        command.add_argument(
+            "--drop-speaker", action="append", default=[], help="leave out this speaker"
+        )
+    report_cmd.add_argument(
+        "--train",
+        type=Path,
+        default=Path("data/prepared/train.jsonl"),
+        help="manifest for word frequencies",
+    )
+    report_cmd.add_argument("--examples", type=int, default=4)
 
     for command in (transcribe, eval_cmd):
         command.add_argument(
@@ -126,6 +184,75 @@ def main() -> None:
             print(f"{name}: {count}")
         return
 
+    if args.command == "codeswitch":
+        tagger = codeswitch.Tagger.load(args.data_dir / "raw" / "wordlists")
+        sources = set(args.source) if args.source else None
+        if args.action == "check":
+            fame = codeswitch.download(args.data_dir / "raw" / "wordlists")
+            lines = codeswitch.tagger_check(tagger, fame["fame-ud-test.conllu"])
+            manifests = {
+                str(path): [
+                    u
+                    for u in read_manifest(path)
+                    if sources is None or u.source in sources
+                ]
+                for path in args.manifest
+            }
+            for name, utterances in manifests.items():
+                lines.append(
+                    f"most frequent words tagged nl in {name}: "
+                    + codeswitch.most_frequent(utterances, tagger, "nl", args.top)
+                )
+            if args.exceptions_csv:
+                n = codeswitch.write_exceptions(
+                    args.exceptions_csv, manifests, tagger, args.top
+                )
+                lines.append(f"wrote {n} words to {args.exceptions_csv}")
+            print("\n".join(lines))
+            return
+        if args.action == "sample":
+            utterances, hypotheses = codeswitch.load_predictions(
+                args.manifest, args.predictions, sources, set(args.drop_speaker)
+            )
+            toks = codeswitch.tokens(utterances, hypotheses, tagger)
+            n = codeswitch.sample_switch_errors(
+                utterances,
+                hypotheses,
+                toks,
+                tagger,
+                codeswitch.Glosses.load(args.data_dir / "raw" / "wordlists"),
+                args.out,
+                args.n,
+                args.seed,
+            )
+            print(f"wrote {n} errors to {args.out}")
+            return
+        counts = codeswitch.training_counts(args.train)
+        glosses = codeswitch.Glosses.load(args.data_dir / "raw" / "wordlists")
+        print("\n".join(f"Wiktionary {v}" for v in glosses.versions))
+        first: set[str] | None = None
+        for predictions in args.predictions:
+            utterances, hypotheses = codeswitch.load_predictions(
+                args.manifest, predictions, sources, set(args.drop_speaker)
+            )
+            audio = {u.audio for u in utterances}
+            first = audio if first is None else first
+            if audio != first:
+                print(f"warning: {predictions} covers other items than the first file")
+            toks = codeswitch.tokens(utterances, hypotheses, tagger, args.sentences)
+            lines = codeswitch.report(
+                f"{predictions.stem} ({len(utterances)} items)",
+                toks,
+                tagger,
+                glosses,
+                counts,
+                args.examples,
+            )
+            if any(t.bracket for t in toks) and predictions == args.predictions[0]:
+                lines = codeswitch.bracket_agreement(toks) + lines
+            print("\n".join(lines), flush=True)
+        return
+
     if args.command == "train":
         model = train(
             TrainConfig(
@@ -156,11 +283,18 @@ def main() -> None:
 
     utterances = _first_per_source(read_manifest(args.manifest), args.limit)
     hypotheses: list[str] = []
+    saved = args.save.open("w", encoding="utf-8") if args.save else None
     for utterance in utterances:
         hypotheses.append(transcribe_item(transcriber, utterance, args.long_form))
+        if saved:
+            row = {"audio": str(Path(utterance.audio).resolve()), "hyp": hypotheses[-1]}
+            saved.write(json.dumps(row, ensure_ascii=False) + "\n")
+            saved.flush()
         if args.long_form:
             print(
                 f"{Path(utterance.audio).name}: {score([utterance.text], hypotheses[-1:])}"
             )
+    if saved:
+        saved.close()
     for source, result in score_by_source(utterances, hypotheses).items():
         print(f"{source:>5}: {result}")
