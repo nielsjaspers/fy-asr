@@ -37,17 +37,32 @@ class Utterance:
     duration: float
     recording: str = ""
     offset: float = 0.0
+    bracketed: tuple[int, ...] = ()
 
 
 def read_manifest(path: Path) -> list[Utterance]:
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     return [
-        Utterance(**{**row, "audio": str(path.parent / row["audio"])}) for row in rows
+        Utterance(
+            **{
+                **row,
+                "audio": str(path.parent / row["audio"]),
+                "bracketed": tuple(row.get("bracketed", ())),
+            }
+        )
+        for row in rows
     ]
 
 
+def _manifest_row(row: Utterance) -> dict:
+    fields = asdict(row)
+    if not row.bracketed:
+        del fields["bracketed"]
+    return fields
+
+
 def _write_manifest(path: Path, rows: Iterable[Utterance]) -> int:
-    lines = [json.dumps(asdict(row), ensure_ascii=False) for row in rows]
+    lines = [json.dumps(_manifest_row(row), ensure_ascii=False) for row in rows]
     path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
     return len(lines)
 
@@ -274,19 +289,30 @@ def textgrid_tier(text: str, name: str) -> list[tuple[float, float, str]]:
     raise KeyError(name)
 
 
-def bhc_text(raw: str) -> str | None:
+def bhc_text(raw: str) -> tuple[str, tuple[int, ...]] | None:
     """Normalize a Boarnsterhim phrase to FRIS conventions, or None to skip it.
 
-    `[...]` marks code-switches or overlapped speech, `word!` a self-correction
-    and `...` unintelligible speech (corpus paper, section 3.2).
+    Also returns the indices of the words that were inside `[...]`, which marks
+    code-switches (Dutchisms, in the LREC 2018 paper) or overlapped speech.
+    `word!` marks a self-correction and `...` unintelligible speech (corpus
+    paper in the 2.0 release, section 3.2).
     """
     text = " ".join(raw.replace("´", "'").split())
     if not text or "..." in text or re.search(r"[^\w\s'\-!\[\]]", text):
         return None
-    words = [
-        "uh" if w in ("eh", "ehm") else w for w in re.sub(r"[\[\]!]", "", text).split()
-    ]
-    return " ".join(words) or None
+    words: list[str] = []
+    bracketed: list[int] = []
+    depth = 0
+    for token in text.split():
+        inside = depth > 0 or token.startswith("[")
+        depth = max(0, depth + token.count("[") - token.count("]"))
+        word = re.sub(r"[\[\]!]", "", token)
+        if not word:
+            continue
+        if inside:
+            bracketed.append(len(words))
+        words.append("uh" if word in ("eh", "ehm") else word)
+    return (" ".join(words), tuple(bracketed)) if words else None
 
 
 def _bhc(raw: Path, out: Path) -> tuple[list[Utterance], list[Utterance]] | None:
@@ -307,16 +333,16 @@ def _bhc(raw: Path, out: Path) -> tuple[list[Utterance], list[Utterance]] | None
         for grid in grids:
             stem = Path(grid).stem
             phrases = [
-                (start, end, text)
+                (start, end, *parsed)
                 for start, end, raw_text in textgrid_tier(
                     z.read(grid).decode("utf-8"), "orthographic"
                 )
-                if (text := bhc_text(raw_text))
+                if (parsed := bhc_text(raw_text))
             ]
             targets = [audio_dir / f"{stem}_{i:04d}.wav" for i in range(len(phrases))]
             if not all(t.exists() for t in targets):
                 audio = load_audio(z.read(grid.removesuffix(".TextGrid") + ".WAV"))
-                for (start, end, _), target in zip(phrases, targets):
+                for (start, end, _, _), target in zip(phrases, targets):
                     write_wav(
                         target,
                         audio[int(start * SAMPLE_RATE) : int(end * SAMPLE_RATE)],
@@ -330,8 +356,9 @@ def _bhc(raw: Path, out: Path) -> tuple[list[Utterance], list[Utterance]] | None
                     duration=round(end - start, 3),
                     recording=stem,
                     offset=round(start, 3),
+                    bracketed=bracketed,
                 )
-                for (start, end, text), target in zip(phrases, targets)
+                for (start, end, text, bracketed), target in zip(phrases, targets)
             ]
     held_out = {
         stem: rows for stem, rows in recordings.items() if stem.endswith("-BHC2-S")

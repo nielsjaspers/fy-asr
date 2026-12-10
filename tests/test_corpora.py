@@ -64,9 +64,14 @@ def test_frisian_transcript_drops_headers_turn_stamps_and_dutch_translation(
 
 def test_bhc_text_follows_fris_conventions() -> None:
     assert bhc_text("mar at je in tsjer! eh sterke [jongen kom jij]") == (
-        "mar at je in tsjer uh sterke jongen kom jij"
+        "mar at je in tsjer uh sterke jongen kom jij",
+        (7, 8, 9),
     )
-    assert bhc_text("frij folle yn ´t Frysk ehm") == "frij folle yn 't Frysk uh"
+    assert bhc_text("frij folle yn ´t Frysk ehm") == ("frij folle yn 't Frysk uh", ())
+    assert bhc_text("[foaruit] je kinne [ ] net [folmaakt] wêze") == (
+        "foaruit je kinne net folmaakt wêze",
+        (0, 4),
+    )
     assert bhc_text("dat ha ik ... dus") is None
     assert bhc_text("  ") is None
 
