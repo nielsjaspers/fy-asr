@@ -2,7 +2,10 @@ import numpy as np
 
 from fy_asr.codeswitch import (
     Bootstrap,
+    Bracket,
+    Equivalence,
     Glosses,
+    Review,
     Tag,
     Tagger,
     Token,
@@ -94,3 +97,42 @@ def test_matched_difference_uses_the_same_cells_in_every_draw() -> None:
     result = Bootstrap(toks).standardized(tag == "nl", tag == "fy", cells)
     assert result is not None
     assert result[2].low == 0.0
+
+
+def test_lenient_scoring_forgives_dutch_words_or_both_sides() -> None:
+    equivalence = Equivalence(
+        TAGGER,
+        Glosses(
+            dutch={"toen": frozenset({"then"}), "heel": frozenset({"very"})},
+            frisian={"doe": frozenset({"then"}), "hiel": frozenset({"very"})},
+        ),
+        verdicts={
+            ("kom", "kim"): Review("equivalent", "spelling variant"),
+            ("hy", "hij"): Review("equivalent", "other language"),
+            ("sei", "zei"): Review("unsure"),
+        },
+    )
+
+    def sub(word: str, tag: Tag, hyp: str, bracket: Bracket = "") -> Token:
+        return Token("u", "s", 0, 0, 0, word, tag, bracket, "sub", hyp)
+
+    toks = [
+        sub("toen", "nl", "doe"),
+        sub("hiel", "fy", "heel"),
+        sub("kom", "shared", "kim", bracket="switch"),
+        sub("sei", "fy", "zei"),
+        sub("hy", "fy", "hij"),
+        Token("u", "s", 0, 0, 0, "toen", "nl", "", "del", ""),
+    ]
+    accepted = {
+        scoring: [t.outcome == "ok" for t in equivalence.rescore(toks, scoring)]
+        for scoring in equivalence.scorings
+    }
+    assert accepted == {
+        "strict": [False] * 6,
+        "one-sided Wiktionary": [True, False, False, False, False, False],
+        "symmetric Wiktionary": [True, True, False, False, False, False],
+        "one-sided reviewed": [False, False, True, False, False, False],
+        "symmetric reviewed": [False, False, True, False, True, False],
+        "symmetric language only": [False, False, False, False, True, False],
+    }

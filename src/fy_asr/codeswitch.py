@@ -1,5 +1,6 @@
 import csv
 import datetime
+import difflib
 import hashlib
 import json
 import math
@@ -9,7 +10,7 @@ import unicodedata
 import urllib.request
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -22,6 +23,25 @@ from fy_asr.evaluate import normalize
 Tag = Literal["fy", "nl", "shared", "unknown", "filler"]
 Outcome = Literal["ok", "sub", "del"]
 Bracket = Literal["", "switch", "overlap"]
+Scoring = Literal[
+    "strict",
+    "one-sided Wiktionary",
+    "symmetric Wiktionary",
+    "one-sided reviewed",
+    "symmetric reviewed",
+    "symmetric language only",
+]
+SCORINGS: tuple[Scoring, ...] = (
+    "strict",
+    "one-sided Wiktionary",
+    "symmetric Wiktionary",
+    "one-sided reviewed",
+    "symmetric reviewed",
+    "symmetric language only",
+)
+Verdict = Literal["equivalent", "not equivalent", "unsure"]
+VERDICTS: tuple[Verdict, ...] = ("equivalent", "not equivalent", "unsure")
+KINDS = ("", "other language", "spelling variant", "other inflection")
 ErrorKind = Literal[
     "dropped",
     "Frisian-list word",
@@ -83,6 +103,7 @@ SAME_IN_BOTH = {
     "wageningen",
 }
 BOOTSTRAP = 2000
+SIMILAR_SPELLING = 0.67
 
 
 def download(raw: Path, files: dict[str, str] = DOWNLOADS) -> dict[str, Path]:
@@ -351,6 +372,7 @@ class Bootstrap:
                 axis=1
             )
         o_rate = Rate(o_value, *_interval(o_boot), sum(r.n for r, _ in parts))
+        t_rate = Rate(t_rate.rate, *_interval(t_boot), t_rate.n)
         d = Diff(t_rate.rate - o_value, *_interval(t_boot - o_boot))
         return t_rate, o_rate, d, covered.sum() / target.sum()
 
@@ -443,6 +465,19 @@ class Glosses:
             tuple(_version(path) for path in paths.values()),
         )
 
+    def same_word(self, reference: str, output: str) -> bool | None:
+        """Glosses overlap with either word read as Dutch or Frisian; None when either
+        word has no glosses."""
+        ref = self.dutch.get(reference, frozenset()) | self.frisian.get(
+            reference, frozenset()
+        )
+        out = self.dutch.get(output, frozenset()) | self.frisian.get(
+            output, frozenset()
+        )
+        if not ref or not out:
+            return None
+        return bool(ref & out)
+
     def translation(self, dutch: str, frisian: str) -> bool | None:
         """None when either word has no glosses."""
         if dutch not in self.dutch or frisian not in self.frisian:
@@ -534,6 +569,211 @@ def per_speaker(
     return lines
 
 
+def dutch_side(token: Token) -> bool:
+    return token.tag == "nl" or token.bracket == "switch"
+
+
+@dataclass(frozen=True)
+class Review:
+    verdict: Verdict
+    kind: str = ""
+
+
+def read_verdicts(path: Path) -> dict[tuple[str, str], Review]:
+    """Pair verdicts from a CSV; filled `native_check` and `native_kind` columns
+    override `verdict` and `kind`.
+
+    `kind` says how an equivalent output differs: "other language",
+    "spelling variant" or "other inflection".
+    """
+    with path.open(encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    verdicts: dict[tuple[str, str], Review] = {}
+    for row in rows:
+        pair = (row["reference_word"], row["output_word"])
+        verdict = (row.get("native_check") or row["verdict"]).strip()
+        kind = (row.get("native_kind") or row.get("kind") or "").strip()
+        if verdict not in VERDICTS or kind not in KINDS:
+            raise SystemExit(f"{path}: unknown verdict or kind for {pair}")
+        if verdict == "equivalent" and not kind:
+            raise SystemExit(f"{path}: {pair} is equivalent but has no kind")
+        if pair in verdicts:
+            raise SystemExit(f"{path}: {pair} appears twice")
+        verdicts[pair] = Review(verdict, kind)
+    return verdicts
+
+
+@dataclass(frozen=True)
+class Equivalence:
+    """Which substitutions lenient scoring accepts as another form of the reference word.
+
+    One-sided scoring forgives only code-switch and Dutch-list words; symmetric
+    scoring applies the same evidence to every word. With Wiktionary, the one-sided
+    variant needs a Frisian output whose glosses overlap those of the Dutch word,
+    and the symmetric variant takes any two words whose glosses overlap. Reviewed
+    variants accept the pairs judged "equivalent" in a verdict file; "symmetric
+    language only" accepts only those of kind "other language".
+    """
+
+    tagger: Tagger
+    glosses: Glosses
+    verdicts: Mapping[tuple[str, str], Review] | None = None
+
+    @property
+    def scorings(self) -> tuple[Scoring, ...]:
+        return SCORINGS if self.verdicts is not None else SCORINGS[:3]
+
+    def accepts(self, token: Token, scoring: Scoring) -> bool:
+        if scoring == "strict" or token.outcome != "sub" or token.tag == "filler":
+            return False
+        dutch = dutch_side(token)
+        if scoring.startswith("one-sided") and not dutch:
+            return False
+        if scoring in ("one-sided reviewed", "symmetric reviewed"):
+            review = (self.verdicts or {}).get((token.word, token.hyp))
+            return review is not None and review.verdict == "equivalent"
+        if scoring == "symmetric language only":
+            review = (self.verdicts or {}).get((token.word, token.hyp))
+            return review == Review("equivalent", "other language")
+        if scoring == "one-sided Wiktionary":
+            return bool(self.glosses.translation(token.word, token.hyp))
+        return bool(self.glosses.same_word(token.word, token.hyp))
+
+    def candidate(self, token: Token) -> bool:
+        """Substitutions worth reviewing, by a rule that ignores the comparison group:
+        overlapping glosses, a similar spelling, or words tagged as different languages."""
+        if token.outcome != "sub" or token.tag == "filler":
+            return False
+        if self.glosses.same_word(token.word, token.hyp):
+            return True
+        if {token.tag, self.tagger.tag(token.hyp)} == {"fy", "nl"}:
+            return True
+        similar = difflib.SequenceMatcher(None, token.word, token.hyp).ratio()
+        return similar >= SIMILAR_SPELLING
+
+    def rescore(self, toks: Sequence[Token], scoring: Scoring) -> list[Token]:
+        return [
+            replace(t, outcome="ok") if self.accepts(t, scoring) else t for t in toks
+        ]
+
+
+def lenient_lines(
+    toks: Sequence[Token],
+    equivalence: Equivalence,
+    cells: np.ndarray,
+    a: np.ndarray,
+    b: np.ndarray,
+    names: tuple[str, str],
+) -> list[str]:
+    """Strict and lenient scoring side by side."""
+    same = same_utterance(toks, a, b)
+    speaker = np.array([t.speaker for t in toks])
+    strict = np.array([t.outcome != "ok" for t in toks])
+    rows: dict[str, list[str]] = defaultdict(list)
+    speakers: dict[str, list[str]] = defaultdict(list)
+    for scoring in equivalence.scorings:
+        scored = equivalence.rescore(toks, scoring)
+        wrong = np.array([t.outcome != "ok" for t in scored])
+        boot = Bootstrap(scored)
+        for label, mask in ((names[0], a), (names[1], b)):
+            r, _ = boot.rate(mask)
+            rows[f"{label} error"].append(
+                f"{r.rate:6.1%} [{r.low:5.1%}, {r.high:5.1%}]"
+            )
+            rows[f"{label} errors accepted"].append(
+                f"{(strict & ~wrong & mask).sum():6d}"
+            )
+        for label, mask in (("matched gap", True), ("same utterances", same)):
+            result = boot.standardized(a & mask, b & mask, cells)
+            rows[label].append("  n/a" if result is None else str(result[2]))
+        gaps = {
+            name: _gap(wrong, a & (speaker == name), b & (speaker == name), cells)
+            for name in sorted(set(speaker))
+        }
+        defined = [g for g in gaps.values() if not math.isnan(g)]
+        rows["speakers above 0"].append(
+            f"{sum(g > 0 for g in defined):6d} of {len(defined)}"
+        )
+        for name, gap in gaps.items():
+            shown = "   n/a" if math.isnan(gap) else f"{gap * 100:+5.1f} pt"
+            speakers[f"{name} ({(a & (speaker == name)).sum()})"].append(shown)
+    lines = [
+        f"  {names[0]} against {names[1]}, strict and lenient scoring",
+        f"    {'':<26}" + "".join(f"{s:<26}" for s in equivalence.scorings),
+    ]
+    lines += [f"    {k:<26}" + "".join(f"{c:<26}" for c in v) for k, v in rows.items()]
+    if equivalence.verdicts is not None:
+        subs = np.array([t.outcome == "sub" and t.tag != "filler" for t in toks])
+        known = np.array([(t.word, t.hyp) in equivalence.verdicts for t in toks])
+        lines.append(
+            "    substitutions with a verdict: "
+            + ", ".join(
+                f"{label} {(subs & known & m).sum()} of {(subs & m).sum()}"
+                for label, m in ((names[0], a), (names[1], b))
+            )
+        )
+    lines.append(f"    matched gap per speaker ({names[0]} words)")
+    lines += [
+        f"      {k:<24}" + "".join(f"{c:<26}" for c in v) for k, v in speakers.items()
+    ]
+    return lines
+
+
+def write_pairs(
+    path: Path,
+    runs: Mapping[str, tuple[Sequence[Utterance], Sequence[Token]]],
+    equivalence: Equivalence,
+) -> int:
+    """Candidate pairs for lenient scoring, with their evidence and verdicts, for review."""
+    counts: dict[str, Counter[tuple[str, str]]] = {name: Counter() for name in runs}
+    sides: dict[tuple[str, str], set[str]] = defaultdict(set)
+    examples: dict[tuple[str, str], str] = {}
+    verdicts = equivalence.verdicts or {}
+    for name, (utterances, toks) in runs.items():
+        for t in toks:
+            reviewed = t.outcome == "sub" and (t.word, t.hyp) in verdicts
+            if equivalence.candidate(t) or reviewed:
+                pair = (t.word, t.hyp)
+                counts[name][pair] += 1
+                sides[pair].add("Dutch" if dutch_side(t) else "rest")
+                examples.setdefault(pair, _marked(utterances[t.item], t.position))
+    total = sum(counts.values(), Counter())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as f:
+        out = csv.writer(f)
+        out.writerow(
+            [
+                "reference_word",
+                "output_word",
+                "side",
+                "wiktionary_glosses_overlap",
+                *(f"count {n}" for n in runs),
+                "example",
+                "verdict",
+                "kind",
+                "native_check",
+                "native_kind",
+            ]
+        )
+        for pair, _ in total.most_common():
+            out.writerow(
+                [
+                    *pair,
+                    "+".join(sorted(sides[pair])),
+                    {True: "yes", False: "no", None: "not covered"}[
+                        equivalence.glosses.same_word(*pair)
+                    ],
+                    *(c[pair] for c in counts.values()),
+                    examples[pair],
+                    verdicts[pair].verdict if pair in verdicts else "",
+                    verdicts[pair].kind if pair in verdicts else "",
+                    "",
+                    "",
+                ]
+            )
+    return len(total)
+
+
 def _error_lines(
     label: str,
     group: Sequence[Token],
@@ -577,6 +817,7 @@ def report(
     glosses: Glosses,
     counts: Counter[str],
     examples: int,
+    verdicts: Mapping[tuple[str, str], Review] | None = None,
 ) -> list[str]:
     boot = Bootstrap(toks)
     tag = np.array([t.tag for t in toks])
@@ -614,6 +855,9 @@ def report(
         lines += _compare(boot, a & same, b & same, cells, names)
         if names[0] == "code-switch":
             lines += per_speaker(toks, a, b, cells)
+        lines += lenient_lines(
+            toks, Equivalence(tagger, glosses, verdicts), cells, a, b, names
+        )
     groups = [(f"{names[0]} words", a, True) for _, a, _, names in comparisons]
     groups += [("Frisian-list words", tag == "fy", False)]
     if len(comparisons) > 1:

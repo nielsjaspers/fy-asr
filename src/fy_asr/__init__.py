@@ -120,6 +120,16 @@ def main() -> None:
         help="manifest for word frequencies",
     )
     report_cmd.add_argument("--examples", type=int, default=4)
+    report_cmd.add_argument(
+        "--pairs-csv",
+        type=Path,
+        help="write the candidate pairs for lenient scoring here, for review",
+    )
+    report_cmd.add_argument(
+        "--verdicts",
+        type=Path,
+        help="CSV of reviewed pairs (reference_word, output_word, verdict, kind)",
+    )
 
     for command in (transcribe, eval_cmd):
         command.add_argument(
@@ -230,7 +240,15 @@ def main() -> None:
         counts = codeswitch.training_counts(args.train)
         glosses = codeswitch.Glosses.load(args.data_dir / "raw" / "wordlists")
         print("\n".join(f"Wiktionary {v}" for v in glosses.versions))
+        if (
+            args.pairs_csv
+            and args.verdicts
+            and args.pairs_csv.resolve() == args.verdicts.resolve()
+        ):
+            raise SystemExit("--pairs-csv would overwrite the --verdicts file")
+        verdicts = codeswitch.read_verdicts(args.verdicts) if args.verdicts else None
         first: set[str] | None = None
+        runs = {}
         for predictions in args.predictions:
             utterances, hypotheses = codeswitch.load_predictions(
                 args.manifest, predictions, sources, set(args.drop_speaker)
@@ -240,6 +258,7 @@ def main() -> None:
             if audio != first:
                 print(f"warning: {predictions} covers other items than the first file")
             toks = codeswitch.tokens(utterances, hypotheses, tagger, args.sentences)
+            runs[predictions.stem] = (utterances, toks)
             lines = codeswitch.report(
                 f"{predictions.stem} ({len(utterances)} items)",
                 toks,
@@ -247,10 +266,18 @@ def main() -> None:
                 glosses,
                 counts,
                 args.examples,
+                verdicts,
             )
             if any(t.bracket for t in toks) and predictions == args.predictions[0]:
                 lines = codeswitch.bracket_agreement(toks) + lines
             print("\n".join(lines), flush=True)
+        if args.pairs_csv:
+            n = codeswitch.write_pairs(
+                args.pairs_csv,
+                runs,
+                codeswitch.Equivalence(tagger, glosses, verdicts),
+            )
+            print(f"wrote {n} word pairs to {args.pairs_csv}")
         return
 
     if args.command == "train":
