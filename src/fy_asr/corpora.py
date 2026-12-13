@@ -17,7 +17,7 @@ from huggingface_hub import snapshot_download
 
 from fy_asr.audio import SAMPLE_RATE, load_audio, write_wav
 
-Source = Literal["cv22", "fris", "bhc"]
+Source = Literal["cv22", "fris", "bhc", "vox", "extra"]
 Split = Literal["train", "dev", "test"]
 
 CV22 = ("LokaalHub/frisian-asr-cv22", "54a731d22d602f17499abc6455a9cf387cebb49a")
